@@ -1,0 +1,26 @@
+# Build output
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+
+# CubeIDE workspace metadata
+.settings/
+.cproject
+.project
+*.launch
+
+# HAL and middleware — regenerated from .ioc via CubeMX
+Drivers/STM32G0xx_HAL_Driver/
+Drivers/CMSIS/
+Middlewares/
+
+Startup/
+
+Core/Src/system_stm32g0xx.c
+Core/Src/syscalls.c
+Core/Src/sysmem.c
