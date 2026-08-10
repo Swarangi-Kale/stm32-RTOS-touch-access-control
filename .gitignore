@@ -19,8 +19,10 @@ Drivers/STM32G0xx_HAL_Driver/
 Drivers/CMSIS/
 Middlewares/
 
-Startup/
-
 Core/Src/system_stm32g0xx.c
 Core/Src/syscalls.c
 Core/Src/sysmem.c
+
+Core/Startup/
+
+Core/All_Architectures/
