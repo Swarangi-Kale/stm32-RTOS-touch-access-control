@@ -1,12 +1,10 @@
 # STM32G0 FreeRTOS Touch Access Control
 
-A capacitive-touch access control system built on FreeRTOS and the STM32G070RB — six cooperating
-tasks handle sensor polling, a two-electrode unlock sequence, LED feedback, serialized logging,
-and periodic runtime health reporting, all synchronized with queues, a mutex, and direct task
-notifications instead of a single monolithic loop.
+**A capacitive-touch access control system built on FreeRTOS and the STM32G070RB.**
 
-Built with STM32CubeIDE / STM32CubeMX, on top of the FreeRTOS kernel (GCC ARM_CM0 port, heap_4
-allocator).
+Built with STM32CubeIDE / STM32CubeMX, on top of the FreeRTOS kernel, without using the
+CMSIS-RTOS v2 wrapper (middleware) — to build familiarity with FreeRTOS syntax directly — and
+without using HAL functions.
 
 ---
 
@@ -19,24 +17,36 @@ the sensor, one task owns the unlock logic, one task owns the only UART on the b
 tasks exist purely to make the system's own runtime health observable.
 
 ```
- I2C poll, 20 ms          sensorQueue           task notification (LED_ON/OFF/BLINK)
-┌────────────┐  changed touch state  ┌─────────────┐  ─────────────────────────────►  ┌───────────┐
-│ SensorTask │ ─────────────────────►│ ProcessTask │                                   │  LEDTask  │
-│ (I2C, MPR121)                      │ (unlock FSM)│                                   │  (PA5)    │
-└────────────┘                       └─────────────┘                                   └───────────┘
+ I2C poll, 20 ms     sensorQueue                          task notification
+┌────────────┐  changed touch state  ┌─────────────┐     (LED_ON/OFF/BLINK)         ┌───────────┐
+│ SensorTask │ ─────────────────────►│ ProcessTask │ ─────────────────────────────► │  LEDTask  │
+│ (I2C, MPR121)                      │ (unlock FSM)│                                │  (PA5)    │
+└────────────┘                       └─────────────┘                                └───────────┘
       │                                     │
       │ I2C error → LED_BLINK notification  │ log messages
       ▼                                     ▼
 ┌────────────┐                        logQueue
 │  LEDTask   │◄───────────────────────────────────────────┐
-└────────────┘                                             │
-                                                             ▼
-┌────────────┐  every 30 s   ┌──────────────┐         ┌───────────┐   uartMutex
+└────────────┘                                            │
+                                                          ▼
+┌────────────┐  every 30 s    ┌──────────────┐         ┌───────────┐   uartMutex
 │ TimerTask  │ ─notification─►│ MonitorTask  │──logs──►│  LogTask  │───────────► UART (115200)
-│ (periodic) │               │ (heap/stack   │         │ (sole UART│
-└────────────┘               │  watermarks)  │         │  owner)   │
+│ (periodic) │                │ (heap/stack  │         │ (sole UART│
+└────────────┘                │  watermarks) │         │  owner)   │
                               └──────────────┘         └───────────┘
 ```
+
+- Communication with the MPR121 sensor was established over I2C via raw bare-metal register
+  manipulation.
+- Six tasks were implemented: `SensorTask`, `ProcessTask`, `LogTask`, `LEDTask`, `TimerTask`, and
+  `MonitorTask`.
+- A state machine was implemented to handle the two-electrode unlock pattern.
+- Synchronization objects (queues, a mutex, and direct task notifications) were implemented to
+  coordinate the tasks instead of a single monolithic loop.
+
+---
+
+## 2. Task Description and Architecture
 
 - **`SensorTask`** polls the MPR121 over I2C every 20 ms and only forwards an event to
   `ProcessTask` when the 12-bit touch bitmap actually changes — no polling noise reaches the state
@@ -52,10 +62,6 @@ tasks exist purely to make the system's own runtime health observable.
 - **`MonitorTask`** reports free heap, per-task stack high-water marks, and I2C/queue error
   counters over UART — the system's own built-in instrumentation.
 
----
-
-## 2. Task Architecture
-
 | Task | Priority | Stack (words) | Blocking primitive | Responsibility |
 |---|---|---|---|---|
 | `SensorTask` | 3 | 128 | `vTaskDelayUntil` (20 ms) | Poll MPR121 over I2C; forward touch-state changes |
@@ -65,64 +71,30 @@ tasks exist purely to make the system's own runtime health observable.
 | `LEDTask` | 1 | 64 | `xTaskNotifyWait` | Drive PA5 from notification commands |
 | `MonitorTask` | 1 | 128 | `ulTaskNotifyTake` | Report heap/stack/error diagnostics |
 
-Priorities put the two time-critical, hardware-facing tasks (`SensorTask`, `ProcessTask`) above
-everything else; `TimerTask` sits in between since it only needs to fire on schedule, not
-instantly; logging, LED output, and diagnostics all run at the lowest priority since none of them
-are on the critical path for detecting or reacting to a touch.
-
-Stack sizes in `app_config.h` are not arbitrary — they're set from measured high-water marks
-(`uxTaskGetStackHighWaterMark`, reported live by `MonitorTask`) plus a safety margin, and the
-config file records the observed watermarks inline as a comment, including a specific reduction
-(`STACK_PROCESS` cut from 256 to 192 words after the watermark showed 112 words consistently
-free).
+- Higher the value of the priority number, greater is its priority — 3 has the highest priority
+  and 1 has the lowest.
+- `SensorTask` and `ProcessTask` are given the highest priority since they majorly handle the
+  sensor read and unlock procedure. `TimerTask`, used for the health monitor trigger, is one
+  priority level below since it only needs to trigger every few seconds and hence has a lower
+  resolution requirement.
+- `LogTask`, `LEDTask`, and `MonitorTask` are all kept at the lowest priority.
+- Stack sizes are selected according to the stack requirement of each task via a base estimation,
+  then tweaked via trial and error.
 
 **Synchronization objects actually in use:**
+
+Since the tasks share data and hardware (sensor events, log output, the UART peripheral) instead
+of running in a single loop, synchronization objects are needed to pass data between tasks and
+protect shared resources safely.
+
 - **`sensorQueue`** (depth 6, `SensorMsg_t`) — `SensorTask` → `ProcessTask`
 - **`logQueue`** (depth 8, `LogMsg_t`) — `ProcessTask`/`MonitorTask` → `LogTask`
 - **`uartMutex`** — held by `LogTask` around the UART write loop (100 ms timeout on acquire)
-- **Direct task notifications** (not semaphores) for both the LED command channel
-  (`xTaskNotify(..., eSetValueWithOverwrite)`, so a newer command always overrides a stale one)
-  and the `TimerTask` → `MonitorTask` trigger (`xTaskNotifyGive` / `ulTaskNotifyTake`) — lighter
-  weight than a binary semaphore for a single-writer, single-reader signal
+- **Task notification** — used by **LED command channel** & by **TimerTask** to trigger **MonitorTask**
 
 ---
 
-## 3. Features
-
-- **Two-electrode unlock sequence** (E0 then E11) implemented as an explicit state machine in
-  `ProcessTask`, decoded directly from the MPR121's raw 12-bit touch bitmap (`E0` = bit 0 of the
-  LSB register, `E11` = bit 3 of the MSB register).
-- **State-dependent blocking timeout on a single `xQueueReceive` call** — rather than polling,
-  `ProcessTask` blocks on the sensor queue with a timeout that changes with the current state:
-  `portMAX_DELAY` while idle, a 2 s window to complete the sequence once E0 is touched, and a 3 s
-  auto-revoke window once access is granted. One blocking call does the job of a timer plus a
-  queue read.
-- **Automatic access revocation** — `STATE_ACCESS_GRANTED` isn't latched; if no further event
-  arrives within `ACCESS_GRANT_TIMEOUT_MS`, the queue read simply times out and the state machine
-  revokes access and returns to idle on its own.
-- **Wrong-electrode rejection** — touching anything other than E11 while waiting for the second
-  electrode is explicitly detected and logged as "ACCESS DENIED", distinct from a timeout or an
-  E0 release.
-- **Change-triggered sensor forwarding** — `SensorTask` compares each new I2C read against the
-  last-forwarded value and only queues an event on an actual bitmap change, keeping the queue and
-  `ProcessTask` free of redundant work at the 50 Hz MPR121 sample rate.
-- **I2C fault indication** — five consecutive I2C read failures trigger `LED_BLINK` as a visible
-  fault indicator (distinct from a normal `LED_ON`/`LED_OFF`); the LED reverts automatically as
-  soon as a read succeeds again.
-- **Non-blocking, drop-counted queue sends** — both `sensorQueue` and `logQueue` are posted to
-  with a zero-tick timeout; instead of ever blocking a producer task, a full queue increments a
-  dedicated drop counter (`g_sensorQueueDropCount`, `g_logQueueDropCount`) that shows up in the
-  health report.
-- **Built-in runtime health reporting** — every 30 s, `MonitorTask` logs uptime, free heap
-  (`xPortGetFreeHeapSize`), per-task stack high-water marks for all five other tasks, and the I2C
-  error / queue drop counters — the same instrumentation that was used to size the stacks in the
-  first place is left in the shipped firmware.
-- **Serialized, mutex-protected UART access** — `LogTask` is the only task that ever touches the
-  UART peripheral directly, so no other task needs to reason about interleaved output.
-
----
-
-## 4. Design Highlights — The Unlock State Machine
+## 3. Design Highlights — The Unlock State Machine
 
 | State | On matching event | On timeout / wrong input |
 |---|---|---|
@@ -135,26 +107,19 @@ any unlock attempt — successful or not — is visible on the UART console in r
 
 ---
 
-## 5. Hardware Used
+## 4. Hardware Used
 
-- **MCU:** STM32G070RB, Cortex-M0+ (128 KB flash / 36 KB SRAM), configured for 64 MHz SYSCLK via
-  the internal HSI + PLL (`RCC.HSI` → PLL, `PLLN=8`, `PLLP`/`PLLR = /2`)
-- **Touch sensor:** MPR121 12-channel capacitive touch controller, I2C address `0x5A` (ADDR pin
-  tied to GND), polled at 100 kHz I2C standard mode
-- **Onboard LED:** PA5 (Nucleo-G070RB's user LED), push-pull output
-- **UART:** USB-UART link (or the board's onboard ST-Link VCP) at 115200 baud for log output
-- Two touch pads/wires connected to MPR121 electrodes **E0** and **E11**
+- **MCU:** STM32G070RB, Cortex-M0+ (128 KB flash / 36 KB SRAM)
+- **MPR121:** 12-channel capacitive touch controller
+- **USB-A to Micro_USB** cable
+- **Jumper wires** to connect MPR121 to the STM32
 
 ---
 
-## 6. Toolchain and Dependencies
+## 5. Toolchain and Dependencies
 
 - **STM32CubeIDE** (project generated from `FreeRTOS1.ioc` via STM32CubeMX)
-- **FreeRTOS kernel** — GCC ARM_CM0 port, `heap_4` memory allocator, CMSIS-RTOS v2 wrapper
-  generated but unused directly (tasks are created with the native FreeRTOS API in `main.c`, not
-  through `app_freertos.c`, which remains CubeMX boilerplate)
-- **ST HAL** for RCC/GPIO/TIM6 (used only as the HAL tick source) — regenerated from the `.ioc`,
-  not committed to this repo (see below)
+- **FreeRTOS kernel**
 
 > **Generated files are intentionally excluded from version control** (`.gitignore`): the
 > `Drivers/` (HAL + CMSIS), `Middlewares/` (FreeRTOS), `Startup/`, and a few CubeMX-owned files
@@ -169,7 +134,7 @@ any unlock attempt — successful or not — is visible on the UART console in r
 
 ---
 
-## 7. Build & Setup
+## 6. Build & Setup
 
 Since `.project`/`.cproject` aren't committed (see above), the intended workflow is to regenerate
 the CubeIDE project shell from the `.ioc` and layer this repo's application code on top:
@@ -185,7 +150,7 @@ the CubeIDE project shell from the `.ioc` and layer this repo's application code
 
 ---
 
-## 8. Usage
+## 7. Usage
 
 1. Wire the MPR121 breakout to the MCU's I2C1 pins and connect touch pads/wires to electrodes
    **E0** and **E11**.
@@ -203,7 +168,7 @@ the CubeIDE project shell from the `.ioc` and layer this repo's application code
 
 ---
 
-## 9. Repository Structure
+## 8. Repository Structure
 
 ```
 stm32-RTOS-touch-access-control/
@@ -238,23 +203,12 @@ stm32-RTOS-touch-access-control/
 
 ## Known Limitations & Future Improvements
 
-- **CubeIDE project metadata isn't committed.** `.project`/`.cproject`/`.settings/` are gitignored,
-  so this repo can't be opened directly via *Import Existing Project* — it has to be regenerated
-  from the `.ioc` and layered with this repo's `Core/` files (see *Build & Setup*). *Alternative:*
-  commit a minimal `.project`/`.cproject` pair specifically so *Import* works out of the box,
-  accepting that CubeMX regeneration might occasionally touch them.
 - **No I2C interrupt or DMA path.** `SensorTask` reads the MPR121 with blocking I2C calls once
   every 20 ms; this is simple and currently fine at this poll rate, but ties up `SensorTask` for
   the duration of each transaction rather than yielding the CPU during the transfer.
-- **`app_freertos.c` is dead code.** CubeMX generates it by default, but all RTOS objects and
-  tasks are actually created in `main.c`. Worth either removing the file or documenting it as
-  intentionally unused so a future reader doesn't go looking there for the task list.
 - **No persistent access log or authentication beyond the electrode sequence.** There's no
   record of unlock attempts beyond the live UART stream, and the "credential" is a fixed
   two-electrode sequence with no way to change it without reflashing.
-- **No demo capture yet.** A short terminal recording of a full unlock — E0 touch, E11 touch,
-  LED on, auto-revoke — plus a photo of the MPR121 wiring would make the behavior immediately
-  legible to someone skimming the repo.
 
 ---
 
